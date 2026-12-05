@@ -1,0 +1,67 @@
+name: Download EURUSD Dukascopy BI5
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: First UTC date to download (YYYY-MM-DD)
+        required: true
+        type: string
+        default: "2004-03-01"
+      end_date:
+        description: Last UTC date to download (YYYY-MM-DD)
+        required: true
+        type: string
+        default: "2004-03-01"
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download BI5 range and monitor progress
+        env:
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+        shell: bash
+        run: |
+          python -B monitor_eurusd_bi5.py --watch --interval 10 > monitor-watch.log 2>&1 &
+          monitor_pid=$!
+          cleanup() {
+            kill "$monitor_pid" 2>/dev/null || true
+            wait "$monitor_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          python -B download_eurusd_bi5.py \
+            --start-date "$START_DATE" \
+            --end-date "$END_DATE" \
+            --workers 20 \
+            --request-interval-seconds 1
+
+      - name: Refresh final CSV reports
+        if: always()
+        run: python -B monitor_eurusd_bi5.py
+
+      - name: Upload BI5 files and CSV reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eurusd-bi5-${{ github.run_id }}
+          path: |
+            20??/**
+            local-downloaded-bi5.csv
+            local-download-progress.json
+            monitor-watch.log
+          if-no-files-found: warn
+          retention-days: 30
