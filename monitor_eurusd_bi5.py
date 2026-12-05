@@ -11,7 +11,17 @@ ROOT = Path(__file__).resolve().parent
 MANIFEST_PATTERN = "*-local-download-manifest.csv"
 INDEX_PATH = ROOT / "local-downloaded-bi5.csv"
 PROGRESS_PATH = ROOT / "local-download-progress.json"
-INDEX_FIELDS = ("hour_utc", "relative_path", "compressed_bytes", "tick_count", "sha256")
+MEGA_RECEIPTS_PATH = ROOT / "mega-transferred-bi5.csv"
+SUCCESS_STATUSES = {"downloaded_and_verified", "already_local"}
+INDEX_FIELDS = (
+    "hour_utc",
+    "relative_path",
+    "compressed_bytes",
+    "tick_count",
+    "sha256",
+    "storage_state",
+    "mega_verified_at_utc",
+)
 
 
 def atomic_write(path, content):
@@ -52,8 +62,10 @@ def read_manifests():
                         continue
                     latest_rows[hour] = row
                     row_update_times[hour] = manifest_update
-                    if status == "downloaded_and_verified":
+                    if status in SUCCESS_STATUSES:
                         successful_hours[hour] = row
+                    else:
+                        successful_hours.pop(hour, None)
                     manifest_rows.append(hour)
             if manifest_rows and (
                 last_manifest_update is None
@@ -71,6 +83,18 @@ def read_manifests():
         last_manifest_update,
         latest_manifest_hour,
     )
+
+
+def read_mega_receipts():
+    receipts = {}
+    if not MEGA_RECEIPTS_PATH.is_file():
+        return receipts
+    with MEGA_RECEIPTS_PATH.open("r", encoding="utf-8", newline="") as source:
+        for row in csv.DictReader(source):
+            relative_path = row.get("relative_path")
+            if relative_path:
+                receipts[relative_path] = row
+    return receipts
 
 
 def hour_path(hour):
@@ -126,23 +150,47 @@ def refresh():
     successful_bytes = 0
     successful_ticks = 0
     missing_success_files = 0
+    local_bi5_bytes = 0
+    local_bi5_files = 0
+    mega_verified_bytes = 0
+    mega_verified_files = 0
+    mega_receipts = read_mega_receipts()
 
     for hour, row in sorted(successful_hours.items()):
         file_path = hour_path(hour)
-        if not file_path.is_file():
+        relative_path = file_path.relative_to(ROOT).as_posix()
+        receipt = mega_receipts.get(relative_path)
+        local_present = file_path.is_file()
+        if not local_present and not receipt:
             missing_success_files += 1
             continue
-        size = file_path.stat().st_size
+        manifest_size = int(row.get("compressed_bytes") or 0)
+        receipt_size = int(receipt.get("compressed_bytes") or 0) if receipt else 0
+        size = file_path.stat().st_size if local_present else receipt_size or manifest_size
+        if local_present:
+            local_bi5_files += 1
+            local_bi5_bytes += size
+        if receipt:
+            mega_verified_files += 1
+            mega_verified_bytes += receipt_size or size
         tick_count = int(row.get("tick_count") or 0)
         successful_bytes += size
         successful_ticks += tick_count
         index_rows.append(
             {
                 "hour_utc": hour,
-                "relative_path": str(file_path.relative_to(ROOT)),
+                "relative_path": relative_path,
                 "compressed_bytes": size,
                 "tick_count": tick_count,
-                "sha256": row.get("sha256", ""),
+                "sha256": row.get("sha256") or (receipt.get("sha256", "") if receipt else ""),
+                "storage_state": (
+                    "local_and_mega"
+                    if local_present and receipt
+                    else "local_only"
+                    if local_present
+                    else "mega_only"
+                ),
+                "mega_verified_at_utc": receipt.get("verified_at_utc", "") if receipt else "",
             }
         )
 
@@ -170,6 +218,10 @@ def refresh():
         "successful_download_mib": round(successful_bytes / (1024 * 1024), 3),
         "successful_download_ticks": successful_ticks,
         "successful_download_files_missing": missing_success_files,
+        "local_bi5_files": local_bi5_files,
+        "local_bi5_bytes": local_bi5_bytes,
+        "mega_verified_files": mega_verified_files,
+        "mega_verified_bytes": mega_verified_bytes,
         "index_updated_this_refresh": index_updated,
         "latest_status_counts": dict(status_counts),
         "last_manifest_update_utc": (
@@ -191,12 +243,15 @@ def print_progress(progress):
     )
     print(
         "{updated} | slots={slots:,} | downloaded={count:,} | "
-        "size={mib:,.2f} MiB | queued={queued:,} | in-flight={active} | "
+        "size={mib:,.2f} MiB | local={local:,} | MEGA={mega:,} | "
+        "queued={queued:,} | in-flight={active} | "
         "stale={stale:,} | unresolved={unresolved:,} | latest={latest}".format(
             updated=progress["updated_at_utc"],
             slots=progress["unique_hour_slots_with_manifest_status"],
             count=progress["successful_downloads"],
             mib=progress["successful_download_mib"],
+            local=progress["local_bi5_files"],
+            mega=progress["mega_verified_files"],
             queued=len(progress["queued_hours_utc"]),
             active=",".join(progress["in_progress_hours_utc"]) or "-",
             stale=len(progress["stale_in_progress_hours_utc"]),
